@@ -29,6 +29,19 @@ def test_database_setup(db_path):
         assert "energy_hourly" in tables
 
 
+def test_setup_adds_firmware_version_to_existing_labels(db_path):
+    """Labels stored before the firmware_version column existed come back with a None firmware (issue #30)."""
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE labels (label_id INTEGER PRIMARY KEY AUTOINCREMENT, label STRING UNIQUE)")
+        conn.execute("INSERT INTO labels(label) VALUES ('efergy_h3_747952')")
+    conn.close()
+
+    db = Database(db_path)
+    db.setup()
+
+    assert db.get_all_labels() == [{"label": "efergy_h3_747952", "firmware_version": None}]
+
+
 def test_log_data_and_labels(db):
     db.log_data("test_label", 100.0, "2.3.7", timestamp=1000)
     db.log_data("test_label", 200.0, "2.3.7", timestamp=1100)

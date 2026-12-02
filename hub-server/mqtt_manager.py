@@ -137,6 +137,20 @@ class MQTTManager:
             unit_of_measurement = "W"
             value_template = "{{ (value_json.value | float) }}"
 
+        device = {
+            "name": DEVICE_NAME,
+            "identifiers": DEVICE_IDENTIFIERS,
+            "manufacturer": DEVICE_MANUFACTURER,
+            "model": DEVICE_MODEL,
+            "hw_version": f"{hub_version}",
+            "configuration_url": DEVICE_URL,
+        }
+        # Home Assistant rejects the whole discovery message if a typed field
+        # is null. The firmware can be None for labels stored before the
+        # firmware_version column existed, so omit sw_version when unknown.
+        if firmware_version:
+            device["sw_version"] = str(firmware_version)
+
         payload = {
             "name": f"{POWER_NAME} - {sid}",
             "state_topic": topic,
@@ -146,15 +160,7 @@ class MQTTManager:
             "icon": POWER_ICON,
             "device_class": POWER_DEVICE_CLASS,
             "state_class": POWER_STATE_CLASS,
-            "device": {
-                "name": DEVICE_NAME,
-                "identifiers": DEVICE_IDENTIFIERS,
-                "manufacturer": DEVICE_MANUFACTURER,
-                "model": DEVICE_MODEL,
-                "sw_version": firmware_version,
-                "hw_version": f"{hub_version}",
-                "configuration_url": DEVICE_URL,
-            }
+            "device": device,
         }
 
         # Clear existing discovery first
