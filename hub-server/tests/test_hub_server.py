@@ -167,3 +167,71 @@ def test_post_ping(test_server):
     status, data = http_request(host, port, "POST", "/any", body=payload, headers=headers)
     assert status == 200
     assert data == b"success"
+
+
+# --- Experimental signed hub commands (issue #33) ---
+
+import hub_server
+
+REF_HOST = "2A.A9.A5.5410EC.h3.sensornet.info"
+CMD_HEADERS = {
+    "Content-Type": "application/eh-data",
+    "Host": REF_HOST,
+    "X-TS": "69244940:46",
+    "X-Version": "3.7.1",
+}
+
+
+def _h3_headers(body):
+    h = dict(CMD_HEADERS)
+    h["Content-Length"] = str(len(body))
+    return h
+
+
+def test_hub_command_disabled_by_default(test_server, monkeypatch):
+    monkeypatch.setattr(hub_server, "HUB_COMMAND", "")
+    host, port = test_server
+    body = b"815751|1|EFCT|P1,391.86|-66"
+    status, data = http_request(host, port, "POST", "/h3", body=body, headers=_h3_headers(body))
+    assert status == 200
+    assert data == b"success"
+
+
+def test_hub_command_pair_sent_once_per_hub(test_server, monkeypatch):
+    monkeypatch.setattr(hub_server, "HUB_COMMAND", "PAIR")
+    host, port = test_server
+    body = b"815751|1|EFCT|P1,391.86|-66"
+
+    # First POST from this hub gets the signed command.
+    status, data = http_request(host, port, "POST", "/h3", body=body, headers=_h3_headers(body))
+    assert status == 200
+    assert data.endswith(b"PAIR")
+    assert len(data) == 32 + len(b"PAIR")
+
+    # Subsequent POSTs from the same hub fall back to the normal success reply.
+    status, data = http_request(host, port, "POST", "/h3", body=body, headers=_h3_headers(body))
+    assert status == 200
+    assert data == b"success"
+
+
+def test_hub_command_ignores_unknown_verb(test_server, monkeypatch):
+    monkeypatch.setattr(hub_server, "HUB_COMMAND", "DESTROY")
+    host, port = test_server
+    body = b"815751|1|EFCT|P1,391.86|-66"
+    status, data = http_request(host, port, "POST", "/h3", body=body, headers=_h3_headers(body))
+    assert status == 200
+    assert data == b"success"
+
+
+def test_hub_command_not_sent_on_other_paths(test_server, monkeypatch):
+    monkeypatch.setattr(hub_server, "HUB_COMMAND", "PAIR")
+    host, port = test_server
+    body = b"123456|789012"
+    headers = dict(CMD_HEADERS)
+    headers["Content-Type"] = "application/eh-ping"
+    headers["Content-Length"] = str(len(body))
+    status, data = http_request(host, port, "POST", "/recjson", body=b"json=x", headers={
+        "Content-Type": "application/x-www-form-urlencoded", "Content-Length": "6", "Host": REF_HOST,
+    })
+    assert status == 200
+    assert data == b"success"

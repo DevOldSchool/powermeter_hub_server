@@ -18,11 +18,12 @@ from aggregator import Aggregator
 from payload_parser import parse_sensor_payload
 from bulk_parser import parse_h3bulk_payload
 from __version__ import __version__
+from hub_commands import resolve_command, mac_from_host, SUPPORTED_COMMANDS
 from config import (
     SERVER_PORT, LOG_LEVEL, MQTT_ENABLED, HA_DISCOVERY, ENERGY_MONTHLY_RESET, HISTORY_RETENTION_MONTHS, SQLITE_TIMEOUT,
     SQLITE_RETRIES, SQLITE_RETRY_DELAY, POWER_VALUE_TEMPLATE_H1, POWER_UNIT_OF_MEASUREMENT_H1, POWER_VALUE_TEMPLATE_H2,
     POWER_UNIT_OF_MEASUREMENT_H2, POWER_VALUE_TEMPLATE_H3, POWER_UNIT_OF_MEASUREMENT_H3, ENERGY_VALUE_TEMPLATE,
-    ENERGY_UNIT_OF_MEASUREMENT
+    ENERGY_UNIT_OF_MEASUREMENT, HUB_COMMAND, HUB_COMMAND_SALT
 )
 
 INT32_MAX = 2_147_483_647
@@ -52,6 +53,9 @@ class EfergyHTTPServer(HTTPServer):
         self.mqtt_manager = mqtt_manager
         self.published_discovery = set()
         self.detected_versions = set()
+        # Hubs (by MAC) a configured HUB_COMMAND has already been delivered to,
+        # so commands such as PAIR fire once rather than on every ~35s POST.
+        self.commanded_hubs = set()
         super().__init__(server_address, request_handler_class, bind_and_activate)
 
 
@@ -221,12 +225,54 @@ class FakeEfergyServer(SimpleHTTPRequestHandler):
             else:
                 self._handle_unknown_packet(post_data_bytes)
 
+            if self._maybe_send_hub_command(parsed_url.path):
+                return
+
             self._send_response(200, b"success")
 
         except Exception as e:
             logging.error(f"Exception in POST: {e}")
             if not self.wfile.closed:
                 self._send_response(500, b"Internal Server Error")
+
+
+    def _maybe_send_hub_command(self, path: str) -> bool:
+        """
+        Experimental (issue #33): if a HUB_COMMAND is configured and has not yet
+        been delivered to this hub, send it (signed) as the response body to the
+        hub's /h3 or /h3bulk POST. The OEM firmware reads the command from the
+        reply body. Returns True when a command was sent, in which case the
+        caller must NOT also send the normal 200 "success" response.
+        """
+        if not HUB_COMMAND or path not in ("/h3", "/h3bulk"):
+            return False
+        if HUB_COMMAND not in SUPPORTED_COMMANDS:
+            logging.warning(
+                "Ignoring unknown HUB_COMMAND %r (supported: %s)",
+                HUB_COMMAND, ", ".join(SUPPORTED_COMMANDS),
+            )
+            return False
+
+        host = self.headers.get("Host", "")
+        mac = mac_from_host(host)
+        if mac and mac in self.server.commanded_hubs:
+            return False
+
+        body = resolve_command(
+            host,
+            self.headers.get("X-TS", ""),
+            self.headers.get("X-Version", ""),
+            HUB_COMMAND,
+            HUB_COMMAND_SALT,
+        )
+        if not body:
+            return False
+
+        logging.info("Sending hub command %s to %s", HUB_COMMAND, mac or host)
+        if mac:
+            self.server.commanded_hubs.add(mac)
+        self._send_response(200, body, content_type="application/octet-stream")
+        return True
 
 
     def do_PUT(self):
