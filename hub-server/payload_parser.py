@@ -2,6 +2,10 @@ import json
 import logging
 from typing import List, Optional
 
+# Known sensor types whose payload format we haven't captured yet.
+UNSUPPORTED_SENSOR_TYPES = {"EFTPM", "EFIR"}
+
+
 def parse_sensor_line(line: str, hub_version: str, firmware_version: str) -> Optional[dict]:
     """
     Parses a single line of sensor data.
@@ -60,6 +64,13 @@ def parse_sensor_line(line: str, hub_version: str, firmware_version: str) -> Opt
                 "metrics": metrics_list,
                 "rssi": rssi_val
             }
+
+        # h1 lines carry a firmware version in data[2], not a sensor type.
+        if hub_version != 'h1' and data_type in UNSUPPORTED_SENSOR_TYPES:
+            logging.warning(
+                f"Unsupported sensor type '{data_type}' for SID={sid}, skipping line: '{line}'"
+            )
+            return None
 
         if hub_version == 'h1':
             # V1: *Raw sensor* values, converted to kilowatts during aggregation

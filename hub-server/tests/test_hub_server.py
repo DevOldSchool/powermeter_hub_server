@@ -7,14 +7,16 @@ from hub_server import EfergyHTTPServer, FakeEfergyServer
 
 @pytest.fixture
 def mock_db():
-    return MagicMock()
+    db = MagicMock()
+    db.get_hub.return_value = None
+    return db
 
 @pytest.fixture
 def mock_mqtt():
     return MagicMock()
 
 @pytest.fixture
-def test_server(mock_db, mock_mqtt):
+def httpd(mock_db, mock_mqtt):
     """
     Starts the HTTP server in a background thread and ensures clean shutdown.
     """
@@ -37,12 +39,17 @@ def test_server(mock_db, mock_mqtt):
     else:
         raise RuntimeError("Server failed to start")
 
-    yield ('127.0.0.1', port)
+    yield httpd
 
     # Clean shutdown
     httpd.shutdown()
     httpd.server_close()
     thread.join()
+
+
+@pytest.fixture
+def test_server(httpd):
+    return ('127.0.0.1', httpd.server_port)
 
 
 def http_request(host, port, method, path, body=None, headers=None):
@@ -61,6 +68,16 @@ def test_get_key(test_server):
     status, data = http_request(host, port, "GET", "/get_key.html")
     assert status == 200
     assert data == b"TT|a1bCDEFGHa1zZ\n"
+
+
+def test_get_key_returns_hubs_own_mode(test_server, mock_db):
+    mock_db.get_hub.return_value = {"mac": "001EC0A40D39", "mode": "E1"}
+    host, port = test_server
+    status, data = http_request(host, port, "GET", "/get_key.html",
+                                headers={"Host": "39.0d.a4.001ec0.keys.sensornet.info"})
+    assert status == 200
+    assert data == b"E1|a1bCDEFGHa1zZ\n"
+    mock_db.get_hub.assert_called_with("001EC0A40D39")
 
 
 def test_check_key(test_server):
@@ -169,69 +186,128 @@ def test_post_ping(test_server):
     assert data == b"success"
 
 
-# --- Experimental signed hub commands (issue #33) ---
-
-import hub_server
+# --- Signed hub commands (issue #33) ---
 
 REF_HOST = "2A.A9.A5.5410EC.h3.sensornet.info"
-CMD_HEADERS = {
-    "Content-Type": "application/eh-data",
-    "Host": REF_HOST,
-    "X-TS": "69244940:46",
-    "X-Version": "3.7.1",
-}
+REF_MAC = "5410ECA5A92A"
+H3_BODY = b"815751|1|EFCT|P1,391.86|-66"
 
 
-def _h3_headers(body):
-    h = dict(CMD_HEADERS)
-    h["Content-Length"] = str(len(body))
-    return h
+def _h3_headers(body=H3_BODY):
+    return {
+        "Content-Type": "application/eh-data",
+        "Host": REF_HOST,
+        "X-TS": "69244940:46",
+        "X-Version": "3.7.1",
+        "Content-Length": str(len(body)),
+    }
 
 
-def test_hub_command_disabled_by_default(test_server, monkeypatch):
-    monkeypatch.setattr(hub_server, "HUB_COMMAND", "")
+def test_no_command_queued_sends_success(test_server):
     host, port = test_server
-    body = b"815751|1|EFCT|P1,391.86|-66"
-    status, data = http_request(host, port, "POST", "/h3", body=body, headers=_h3_headers(body))
+    status, data = http_request(host, port, "POST", "/h3", body=H3_BODY, headers=_h3_headers())
     assert status == 200
     assert data == b"success"
 
 
-def test_hub_command_pair_sent_once_per_hub(test_server, monkeypatch):
-    monkeypatch.setattr(hub_server, "HUB_COMMAND", "PAIR")
+def test_queued_command_delivered_once(httpd, test_server):
     host, port = test_server
-    body = b"815751|1|EFCT|P1,391.86|-66"
+    httpd.command_queue.enqueue(REF_MAC, "PAIR")
 
-    # First POST from this hub gets the signed command.
-    status, data = http_request(host, port, "POST", "/h3", body=body, headers=_h3_headers(body))
+    status, data = http_request(host, port, "POST", "/h3", body=H3_BODY, headers=_h3_headers())
     assert status == 200
     assert data.endswith(b"PAIR")
     assert len(data) == 32 + len(b"PAIR")
+    assert httpd.command_queue.pending(REF_MAC) is None
 
-    # Subsequent POSTs from the same hub fall back to the normal success reply.
-    status, data = http_request(host, port, "POST", "/h3", body=body, headers=_h3_headers(body))
-    assert status == 200
+    status, data = http_request(host, port, "POST", "/h3", body=H3_BODY, headers=_h3_headers())
     assert data == b"success"
 
 
-def test_hub_command_ignores_unknown_verb(test_server, monkeypatch):
-    monkeypatch.setattr(hub_server, "HUB_COMMAND", "DESTROY")
+def test_unsupported_queued_command_dropped(httpd, test_server):
     host, port = test_server
-    body = b"815751|1|EFCT|P1,391.86|-66"
-    status, data = http_request(host, port, "POST", "/h3", body=body, headers=_h3_headers(body))
+    httpd.command_queue.enqueue(REF_MAC, "DESTROY")
+    status, data = http_request(host, port, "POST", "/h3", body=H3_BODY, headers=_h3_headers())
     assert status == 200
     assert data == b"success"
+    assert httpd.command_queue.pending(REF_MAC) is None
 
 
-def test_hub_command_not_sent_on_other_paths(test_server, monkeypatch):
-    monkeypatch.setattr(hub_server, "HUB_COMMAND", "PAIR")
+def test_queued_command_not_sent_on_other_paths(httpd, test_server):
     host, port = test_server
-    body = b"123456|789012"
-    headers = dict(CMD_HEADERS)
-    headers["Content-Type"] = "application/eh-ping"
-    headers["Content-Length"] = str(len(body))
+    httpd.command_queue.enqueue(REF_MAC, "PAIR")
     status, data = http_request(host, port, "POST", "/recjson", body=b"json=x", headers={
         "Content-Type": "application/x-www-form-urlencoded", "Content-Length": "6", "Host": REF_HOST,
     })
     assert status == 200
     assert data == b"success"
+    assert httpd.command_queue.pending(REF_MAC) == "PAIR"
+
+
+def test_queued_command_delivered_to_h2_ping(httpd, test_server):
+    host, port = test_server
+    httpd.command_queue.enqueue("001EC0A40D39", "PAIR")
+    body = b"741459"
+    headers = {
+        "Content-Type": "application/eh-ping",
+        "Host": "39.0d.a4.001ec0.h2.sensornet.info",
+        "X-TS": "6B1695B0",
+        "X-Version": "2.3.7",
+        "Content-Length": str(len(body)),
+    }
+    status, data = http_request(host, port, "POST", "/h2", body=body, headers=headers)
+    assert status == 200
+    assert data.endswith(b"PAIR")
+    assert len(data) == 32 + len(b"PAIR")
+    assert httpd.command_queue.pending("001EC0A40D39") is None
+
+
+def test_unpaired_h2_get_ping_returns_success(test_server, mock_db):
+    host, port = test_server
+    status, data = http_request(host, port, "GET", "/h2", headers={
+        "Host": "39.0d.a4.001ec0.h2.sensornet.info",
+        "Content-Type": "application/eh-ping",
+        "X-Pair": "U",
+    })
+    assert status == 200
+    assert data == b"success"
+    assert mock_db.record_hub.call_args.kwargs["pair_state"] == "U"
+
+
+def test_queued_command_delivered_on_unpaired_get_ping(httpd, test_server):
+    host, port = test_server
+    httpd.command_queue.enqueue("001EC0A40D39", "REBOOT")
+    status, data = http_request(host, port, "GET", "/h2", headers={
+        "Host": "39.0d.a4.001ec0.h2.sensornet.info",
+        "Content-Type": "application/eh-ping",
+        "X-TS": "6B169772",
+        "X-Version": "2.3.7",
+        "X-Pair": "U",
+    })
+    assert status == 200
+    assert data.endswith(b"REBOOT")
+    assert httpd.command_queue.pending("001EC0A40D39") is None
+
+
+def test_hub_recorded_from_ping(test_server, mock_db):
+    host, port = test_server
+    http_request(host, port, "GET", "/h2", headers={
+        "Host": "39.0d.a4.001ec0.h2.sensornet.info",
+        "Content-Type": "application/eh-ping",
+        "X-Version": "2.3.7",
+        "X-Mode": "E1",
+        "X-Pair": "U",
+    })
+    mock_db.record_hub.assert_called_with(
+        "001EC0A40D39", hub_type="h2", firmware_version="2.3.7", mode="E1", pair_state="U",
+    )
+
+
+def test_invalid_mode_not_recorded(test_server, mock_db):
+    host, port = test_server
+    http_request(host, port, "GET", "/h3", headers={
+        "Host": REF_HOST,
+        "X-Mode": "E1|bad",
+    })
+    assert mock_db.record_hub.call_args.kwargs["mode"] is None
+    assert mock_db.record_hub.call_args.kwargs["hub_type"] == "h3"

@@ -66,14 +66,13 @@ ENERGY_MONTHLY_RESET = os.getenv("ENERGY_MONTHLY_RESET", "false").lower() in ("t
 # History retention in months (0 means keep everything)
 HISTORY_RETENTION_MONTHS = int(os.getenv("HISTORY_RETENTION_MONTHS", "0"))
 
-# Experimental: signed server->hub command (see hub_commands.py and issue #33).
-# Empty disables the feature (default). Supported: PAIR, PROMISCUOUS, REBOOT.
-# The command is sent once per hub (by MAC) in reply to its next /h3 POST.
-# PAIR clears stored transmitter IDs and opens pairing; press the transmitter's
-# link button after enabling it, then disable it again.
-HUB_COMMAND = os.getenv("HUB_COMMAND", "").strip().upper()
-# Salt used to sign the command; override only if your firmware differs.
+# Signing salt for server->hub commands (see hub_commands.py).
 HUB_COMMAND_SALT = os.getenv("HUB_COMMAND_SALT", "6ya!89")
+
+# Control API for queuing hub commands (see control_api.py). Requires a token.
+HUB_API_ENABLED = os.getenv("HUB_API_ENABLED", "false").lower() in ("true", "1", "yes", "on")
+HUB_API_PORT = int(os.getenv("HUB_API_PORT", "5001"))
+HUB_API_TOKEN = os.getenv("HUB_API_TOKEN", "")
 
 DEVICE_NAME = os.getenv("DEVICE_NAME", "Efergy Hub")
 DEVICE_IDENTIFIERS = os.getenv("DEVICE_IDENTIFIERS", ["efergy"])

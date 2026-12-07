@@ -1,26 +1,29 @@
 """
-Experimental: signed server->hub commands for Efergy H2/H3 hubs.
+Signed server->hub commands for Efergy H2/H3 hubs.
 
-The OEM firmware (observed on H3, firmware 3.7.1) accepts a small set of
-commands from the server in the body of the HTTP response to the hub's POST
-to /h3 or /h3bulk. The command is authenticated with an MD5 of the hub MAC,
-a fixed salt, the request timestamp (X-TS), the firmware version (X-Version)
-and the command verb. The hub ignores a reply whose hash does not match.
+The OEM firmware accepts a small set of commands from the server in the body
+of the HTTP response to the hub's request:
+
+    H3  /h3, /h3bulk   confirmed on firmware 3.7.1
+    H2  /h2            PAIR and REBOOT accepted on firmware 2.3.7
+
+The command is authenticated with an MD5 of the hub MAC, a fixed salt, the
+request timestamp (X-TS), the firmware version (X-Version) and the command
+verb. The hub ignores a reply whose hash does not match.
 
 Known verbs (from disassembly of the OEM image and the efergy-unchained
 project, which verified HEXFILE and REBOOT against real hardware):
 
-    PAIR         Clear the stored transmitter IDs and enter pairing mode so a
-                 new transmitter can be learned (press its link button).
+    PAIR         Clear the stored transmitter IDs and learn the transmitter(s)
+                 in range.
     PROMISCUOUS  Reported to make the hub accept/report all transmitters
                  regardless of the stored pair list. Not yet confirmed on
                  hardware -- treat as experimental.
     REBOOT       Reboot the hub.
     HEXFILE      Begin a firmware update (not emitted here).
 
-This is OFF by default and gated behind config. It is intended for operators
-who want to re-pair a second-hand hub without the (now dead) Efergy cloud.
-See issue #33.
+Commands are queued via the control API (control_api.py). Intended for
+re-pairing a hub without the (now dead) Efergy cloud.
 """
 import hashlib
 import logging
