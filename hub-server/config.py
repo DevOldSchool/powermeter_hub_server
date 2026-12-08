@@ -66,6 +66,14 @@ ENERGY_MONTHLY_RESET = os.getenv("ENERGY_MONTHLY_RESET", "false").lower() in ("t
 # History retention in months (0 means keep everything)
 HISTORY_RETENTION_MONTHS = int(os.getenv("HISTORY_RETENTION_MONTHS", "0"))
 
+# Signing salt for server->hub commands (see hub_commands.py).
+HUB_COMMAND_SALT = os.getenv("HUB_COMMAND_SALT", "6ya!89")
+
+# Control API for queuing hub commands (see control_api.py). Requires a token.
+HUB_API_ENABLED = os.getenv("HUB_API_ENABLED", "false").lower() in ("true", "1", "yes", "on")
+HUB_API_PORT = int(os.getenv("HUB_API_PORT", "5001"))
+HUB_API_TOKEN = os.getenv("HUB_API_TOKEN", "")
+
 DEVICE_NAME = os.getenv("DEVICE_NAME", "Efergy Hub")
 DEVICE_IDENTIFIERS = os.getenv("DEVICE_IDENTIFIERS", ["efergy"])
 DEVICE_MANUFACTURER = os.getenv("DEVICE_MANUFACTURER", "Efergy")

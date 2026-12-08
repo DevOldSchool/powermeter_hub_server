@@ -4,6 +4,9 @@ services:
     container_name: hub-server
     expose:
       - "5000"
+    ports:
+      # Hub command control API, only active when HUB_API_ENABLED is true.
+      - "5001:5001"
     volumes:
       - ./hub-server/data:/app/data:rw
     environment:
@@ -28,6 +31,10 @@ services:
       ENERGY_MONTHLY_RESET: false
       # Device URL, set this to your management page, example Portainer or your NAS
       DEVICE_URL: "https://github.com/DevOldSchool/powermeter_hub_server"
+      # Hub command control API (re-pair, reboot). Requires a token when enabled.
+      HUB_API_ENABLED: false
+      HUB_API_PORT: 5001
+      HUB_API_TOKEN: ""
 
   legacy-nginx:
     image: ghcr.io/devoldschool/powermeter_hub_server/legacy-nginx:latest

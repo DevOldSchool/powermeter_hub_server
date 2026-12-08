@@ -191,3 +191,36 @@ def test_connection_error_recovery(db, caplog):
 
     # Restore original method
     db._connect = original_connect
+
+
+def test_record_hub_keeps_first_mode_and_updates_the_rest(db):
+    mac = "001EC0A40D39"
+    assert db.get_hub(mac) is None
+    db.record_hub(mac, hub_type="h2", firmware_version="2.3.7", mode="E1", pair_state="P")
+    first = db.get_hub(mac)
+    assert first["first_seen"] is not None
+
+    db.record_hub(mac, hub_type="h2", firmware_version="2.3.8", mode="TT", pair_state="U")
+    hub = db.get_hub(mac)
+    assert hub["mode"] == "E1"
+    assert hub["firmware_version"] == "2.3.8"
+    assert hub["pair_state"] == "U"
+    assert hub["first_seen"] == first["first_seen"]
+
+
+def test_record_hub_blank_values_keep_stored(db):
+    mac = "001EC0A40D39"
+    db.record_hub(mac, hub_type="h2", firmware_version="2.3.7", pair_state="U")
+    db.record_hub(mac, hub_type="h2", firmware_version="", pair_state=None)
+    hub = db.get_hub(mac)
+    assert hub["firmware_version"] == "2.3.7"
+    assert hub["pair_state"] == "U"
+
+
+def test_set_hub_mode_overwrites_and_creates(db):
+    db.record_hub("001EC0A40D39", mode="TT")
+    db.set_hub_mode("001EC0A40D39", "E1")
+    assert db.get_hub("001EC0A40D39")["mode"] == "E1"
+
+    db.set_hub_mode("AABBCCDDEEFF", "E1")
+    assert [h["mac"] for h in db.get_hubs()] == ["001EC0A40D39", "AABBCCDDEEFF"]

@@ -80,6 +80,9 @@ The `hub-server` will automatically log the detected version at the `INFO` level
 | `HA_DISCOVERY`             | Enable Home Assistant MQTT Discovery (`true`/`false`)     | `false`                     |
 | `ENERGY_MONTHLY_RESET`     | Reset cumulative energy in HA each month (`true`/`false`) | `false`                     |
 | `DEVICE_URL`               | Link to device management (e.g., Portainer or NAS UI)     | `.../powermeter_hub_server` |
+| `HUB_API_ENABLED`          | Enable the hub command control API (`true`/`false`)       | `false`                     |
+| `HUB_API_PORT`             | Port for the control API                                  | `5001`                      |
+| `HUB_API_TOKEN`            | Required `X-Api-Token` value for the control API          | `None`                      |
 
 ### 3. Run the Services
 
@@ -149,6 +152,71 @@ server:
     local-data: "aa.bb.cc.dddddd.sensornet.info 86400 IN A 10.0.0.213"
     local-data: "aa.bb.cc.dddddd.keys.sensornet.info 86400 IN A 10.0.0.213"
 ``` 
+
+## Hub Commands
+
+The server can send signed commands to H2 and H3 hubs, for example to re-pair a hub with your own transmitter now that the Efergy cloud is gone. Commands are sent through a small control API that is **off by default**.
+
+| Command       | Effect                                                                               |
+|---------------|--------------------------------------------------------------------------------------|
+| `PAIR`        | Clears the hub's stored transmitters, reboots it, and learns the transmitter(s) in range. No link-button press needed. |
+| `REBOOT`      | Reboots the hub.                                                                     |
+| `PROMISCUOUS` | Reported to make the hub accept all transmitters. Not confirmed on hardware.          |
+
+**Tested so far:**
+
+| Hub | Firmware | Result |
+|-----|----------|--------|
+| H3  | 3.7.1    | `PAIR` cleared the old transmitter and paired the one in range within seconds. |
+| H2  | 2.3.7    | `PAIR` cleared the pairing and rebooted the hub (re-learning a transmitter not yet tested). `REBOOT` works. |
+| H1  | -        | Not supported. |
+
+### 1. Enable the control API
+
+Set these in `docker-compose.yml` and restart the containers:
+
+```yaml
+HUB_API_ENABLED: true
+HUB_API_PORT: 5001
+HUB_API_TOKEN: <a long random string>
+```
+
+Generate a token with `openssl rand -hex 24`. Anyone who can reach the port and has the token can reboot or re-pair your hub, so keep the token secret and the port on your local network. If the API is enabled without a token, it refuses to start.
+
+### 2. Find your hub
+
+Once the hub is talking to the server, it is listed by MAC address along with its firmware version (`firmware_version`) and pairing state (`pair_state`: `P` = paired, `U` = unpaired):
+
+```shell
+curl -H "X-Api-Token: <token>" http://<hub-server-ip>:5001/api/hubs
+```
+
+### 3. Pair the hub
+
+Put the transmitter you want to pair near the hub and power it on, then queue `PAIR`:
+
+```shell
+curl -H "X-Api-Token: <token>" -H "Content-Type: application/json" \
+  -d '{"mac":"<hub-mac>","command":"PAIR"}' \
+  http://<hub-server-ip>:5001/api/command
+```
+
+The hub cannot be contacted directly. The command is delivered in the reply to its next request, usually within 30 seconds. You'll see `Sending hub command PAIR to <hub-mac>` in the hub-server log. The hub then reboots, reports `pair_state` `U` while it is unpaired, and goes back to `P` once it has learned a transmitter.
+
+### Other API calls
+
+All calls need the `X-Api-Token` header.
+
+| Call | Purpose |
+|------|---------|
+| `GET /api/hubs` | List hubs seen, with any pending command |
+| `GET /api/hubs/<mac>` | One hub's details |
+| `POST /api/command` | Queue a command: `{"mac": "...", "command": "PAIR"}`. A new command replaces an undelivered one. |
+| `GET /api/command/<mac>` | Pending and last delivered command for a hub |
+| `DELETE /api/command/<mac>` | Cancel a pending command |
+| `PUT /api/hubs/<mac>/mode` | Set the key mode sent back to the hub on its next key request, e.g. `{"mode": "E1"}` |
+
+The hub stores a "mode" (its `X-Mode` header) from the key it receives. The server remembers each hub's original mode and hands it back, but if a hub ever picks up the wrong one (e.g. `TT` instead of `E1`), set it with `PUT /api/hubs/<mac>/mode` and queue a `REBOOT`.
 
 ## Data Formats and Units
 

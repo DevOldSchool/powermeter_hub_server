@@ -6,6 +6,7 @@ Efergy hub, logging incoming sensor data to a sqlite database.
 """
 import logging
 import math
+import re
 import socket
 import sys
 from http.server import HTTPServer, SimpleHTTPRequestHandler
@@ -18,14 +19,21 @@ from aggregator import Aggregator
 from payload_parser import parse_sensor_payload
 from bulk_parser import parse_h3bulk_payload
 from __version__ import __version__
+from hub_commands import resolve_command, mac_from_host, SUPPORTED_COMMANDS
+from command_queue import CommandQueue
+from control_api import start_control_api
 from config import (
     SERVER_PORT, LOG_LEVEL, MQTT_ENABLED, HA_DISCOVERY, ENERGY_MONTHLY_RESET, HISTORY_RETENTION_MONTHS, SQLITE_TIMEOUT,
     SQLITE_RETRIES, SQLITE_RETRY_DELAY, POWER_VALUE_TEMPLATE_H1, POWER_UNIT_OF_MEASUREMENT_H1, POWER_VALUE_TEMPLATE_H2,
     POWER_UNIT_OF_MEASUREMENT_H2, POWER_VALUE_TEMPLATE_H3, POWER_UNIT_OF_MEASUREMENT_H3, ENERGY_VALUE_TEMPLATE,
-    ENERGY_UNIT_OF_MEASUREMENT
+    ENERGY_UNIT_OF_MEASUREMENT, HUB_COMMAND_SALT, HUB_API_ENABLED, HUB_API_PORT, HUB_API_TOKEN
 )
 
 INT32_MAX = 2_147_483_647
+HUB_PATHS = ("/h2", "/h3", "/h3bulk")
+DEFAULT_KEY_MODE = "TT"
+FAKE_KEY = "a1bCDEFGHa1zZ"
+_MODE_RE = re.compile(r"^[A-Z0-9]{1,4}$")
 
 
 def is_valid_power_reading(value: float) -> bool:
@@ -52,6 +60,7 @@ class EfergyHTTPServer(HTTPServer):
         self.mqtt_manager = mqtt_manager
         self.published_discovery = set()
         self.detected_versions = set()
+        self.command_queue = CommandQueue()
         super().__init__(server_address, request_handler_class, bind_and_activate)
 
 
@@ -156,13 +165,23 @@ class FakeEfergyServer(SimpleHTTPRequestHandler):
             code = 200
 
             if parsed_url.path == "/get_key.html":
-                content_bytes = b"TT|a1bCDEFGHa1zZ\n"
+                content_bytes = self._key_response()
             elif parsed_url.path == "/check_key.html":
                 # Detect V1 hub by Host header pattern: [MAC].keys.sensornet.info
                 # V2/V3 use: [MAC].[h2/h3].sensornet.info
                 host_header = self.headers.get("Host", "")
                 content_bytes = b"success"
                 logging.debug(f"Key check from: {host_header}")
+            elif parsed_url.path in ("/h2", "/h3"):
+                # A hub with no paired transmitters pings with an empty GET.
+                logging.info(
+                    "Empty ping from %s (X-Pair=%s)",
+                    self.headers.get("Host", ""), self.headers.get("X-Pair", ""),
+                )
+                self._record_hub(parsed_url.path)
+                if self._send_queued_command(parsed_url.path):
+                    return
+                content_bytes = b"success"
             else:
                 code = 404
                 content_bytes = b"Not Found"
@@ -221,12 +240,80 @@ class FakeEfergyServer(SimpleHTTPRequestHandler):
             else:
                 self._handle_unknown_packet(post_data_bytes)
 
+            self._record_hub(parsed_url.path)
+            if self._send_queued_command(parsed_url.path):
+                return
+
             self._send_response(200, b"success")
 
         except Exception as e:
             logging.error(f"Exception in POST: {e}")
             if not self.wfile.closed:
                 self._send_response(500, b"Internal Server Error")
+
+
+    def _send_queued_command(self, path: str) -> bool:
+        """
+        Reply to a hub's /h2, /h3 or /h3bulk request with its queued signed
+        command, if any. Returns True when a command was sent, in which case the
+        caller must not also send the normal "success" response.
+        """
+        if path not in HUB_PATHS:
+            return False
+
+        host = self.headers.get("Host", "")
+        mac = mac_from_host(host)
+        if not mac:
+            return False
+
+        x_ts = self.headers.get("X-TS", "")
+        x_version = self.headers.get("X-Version", "")
+        queue = self.server.command_queue
+
+        command = queue.pending(mac)
+        if command is None:
+            return False
+        if command not in SUPPORTED_COMMANDS:
+            logging.warning("Dropping unsupported queued command %r for %s", command, mac)
+            queue.cancel(mac)
+            return False
+
+        body = resolve_command(host, x_ts, x_version, command, HUB_COMMAND_SALT)
+        if not body:
+            return False
+
+        logging.info("Sending hub command %s to %s", command, mac)
+        queue.mark_delivered(mac)
+        self._send_response(200, body, content_type="application/octet-stream")
+        return True
+
+
+    def _record_hub(self, path: str) -> None:
+        if path not in HUB_PATHS:
+            return
+        mac = mac_from_host(self.headers.get("Host", ""))
+        if not mac:
+            return
+        mode = self.headers.get("X-Mode", "")
+        self.server.database.record_hub(
+            mac,
+            hub_type="h2" if path == "/h2" else "h3",
+            firmware_version=self.headers.get("X-Version"),
+            mode=mode if _MODE_RE.match(mode) else None,
+            pair_state=self.headers.get("X-Pair"),
+        )
+
+    def _key_response(self) -> bytes:
+        """
+        Answer get_key with the hub's own mode as the prefix. The hub stores
+        the prefix as its X-Mode, so a fixed value would overwrite it.
+        """
+        mac = mac_from_host(self.headers.get("Host", ""))
+        hub = self.server.database.get_hub(mac) if mac else None
+        mode = hub.get("mode") if isinstance(hub, dict) else None
+        if not isinstance(mode, str) or not _MODE_RE.match(mode):
+            mode = DEFAULT_KEY_MODE
+        return f"{mode}|{FAKE_KEY}\n".encode("ascii")
 
 
     def do_PUT(self):
@@ -337,6 +424,9 @@ def run_server(database: Database, host: str = '0.0.0.0', port: int = 5000):
     )
 
     logging.info(f"Serving HTTP on {host} port {port}...")
+
+    if HUB_API_ENABLED:
+        start_control_api(httpd.command_queue, database, host, HUB_API_PORT, HUB_API_TOKEN)
 
     try:
         aggregator = Aggregator(db_instance, mqtt_manager)

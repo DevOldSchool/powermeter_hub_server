@@ -127,6 +127,19 @@ class Database:
                     kwh REAL
                 )
             """)
+            # mode is the hub's own key mode (X-Mode). It keeps the first value
+            # seen so get_key can hand it back instead of overwriting it.
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS hubs (
+                    mac TEXT PRIMARY KEY,
+                    hub_type TEXT,
+                    firmware_version TEXT,
+                    mode TEXT,
+                    pair_state TEXT,
+                    first_seen INTEGER,
+                    last_seen INTEGER
+                )
+            """)
             cursor.execute("""
                 CREATE INDEX IF NOT EXISTS idx_labels_label_index
                 ON labels(label)
@@ -250,6 +263,63 @@ class Database:
                 ]
         except Exception as e:
             logging.error(f"Failed to fetch labels: {e}")
+            return []
+
+
+    _HUB_COLUMNS = ("mac", "hub_type", "firmware_version", "mode", "pair_state", "first_seen", "last_seen")
+    _SELECT_HUBS = "SELECT mac, hub_type, firmware_version, mode, pair_state, first_seen, last_seen FROM hubs"
+
+    def record_hub(self, mac: str, hub_type: Optional[str] = None, firmware_version: Optional[str] = None,
+                   mode: Optional[str] = None, pair_state: Optional[str] = None) -> None:
+        """Upsert a hub seen just now. Blank values keep what is stored; mode keeps its first value."""
+        now = int(time.time())
+        try:
+            with self._get_connection() as conn:
+                conn.execute("""
+                    INSERT INTO hubs (mac, hub_type, firmware_version, mode, pair_state, first_seen, last_seen)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(mac) DO UPDATE SET
+                        hub_type = COALESCE(excluded.hub_type, hub_type),
+                        firmware_version = COALESCE(excluded.firmware_version, firmware_version),
+                        mode = COALESCE(mode, excluded.mode),
+                        pair_state = COALESCE(excluded.pair_state, pair_state),
+                        last_seen = excluded.last_seen
+                """, (mac, hub_type or None, firmware_version or None, mode or None, pair_state or None, now, now))
+                conn.commit()
+        except sqlite3.Error as e:
+            logging.error(f"Failed to record hub {mac}: {e}")
+
+    def set_hub_mode(self, mac: str, mode: str) -> None:
+        try:
+            with self._get_connection() as conn:
+                conn.execute("""
+                    INSERT INTO hubs (mac, mode) VALUES (?, ?)
+                    ON CONFLICT(mac) DO UPDATE SET mode = excluded.mode
+                """, (mac, mode))
+                conn.commit()
+        except sqlite3.Error as e:
+            logging.error(f"Failed to set mode for hub {mac}: {e}")
+
+    def get_hub(self, mac: str) -> Optional[dict]:
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    self._SELECT_HUBS + " WHERE mac = ?", (mac,)
+                ).fetchone()
+                return dict(zip(self._HUB_COLUMNS, row)) if row else None
+        except sqlite3.Error as e:
+            logging.error(f"Failed to read hub {mac}: {e}")
+            return None
+
+    def get_hubs(self) -> list[dict]:
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(
+                    self._SELECT_HUBS + " ORDER BY mac"
+                ).fetchall()
+                return [dict(zip(self._HUB_COLUMNS, row)) for row in rows]
+        except sqlite3.Error as e:
+            logging.error(f"Failed to read hubs: {e}")
             return []
 
 
